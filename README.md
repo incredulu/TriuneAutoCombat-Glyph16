@@ -9,7 +9,7 @@ On Project Triune every character is three classes at once. Triune AutoCombat al
 ## Install
 
 1. Download the latest **RoF2** MacroQuest from [macroquest/macroquest/releases](https://github.com/macroquest/macroquest/releases) and extract it somewhere like `C:\MacroQuest`.
-2. Download Triune from [Triune AutoCombat releases](https://github.com/conorhodder/TriuneAutoCombat-Glyph16/releases/latest):
+2. Download Triune from [Triune AutoCombat releases](https://github.com/incredulu/TriuneAutoCombat-Glyph16/releases/latest):
    - **`TriuneAutocombat-full.zip`** - first install. Has everything, including the MQ2Nav zone navmeshes.
    - **`TriuneAutocombat-Update.zip`** - updating. Everything except the navmeshes (they rarely change).
 3. Extract the zip **into the root of your MacroQuest folder**. It merges `lua/`, `config/` and `resources/` into place. Overwrite if asked - your own settings and loadouts are never touched.
@@ -180,7 +180,7 @@ A plugin is one Lua file in `lua/tac/` that returns a table with an `id`, a `nam
 
 ## Links
 
-- [Triune AutoCombat releases](https://github.com/conorhodder/TriuneAutoCombat-Glyph16/releases/latest)
+- [Triune AutoCombat releases](https://github.com/incredulu/TriuneAutoCombat-Glyph16/releases/latest)
 - [MacroQuest releases (RoF2)](https://github.com/macroquest/macroquest/releases)
 - [Project Triune](https://nms.bestemu.com/)
 - [Release notes](RELEASES.md) - short summary per release
