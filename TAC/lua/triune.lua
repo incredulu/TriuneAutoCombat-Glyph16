@@ -140,7 +140,7 @@ local loadout        = { gems = {}, aas = {}, discs = {}, actions = {}, clickies
 local MODES = {
     PRIMARY       = { 'Manual', 'Puller', 'Assist' },
     SUBMODES      = {
-        Puller = { 'Hunt', 'Camp' },
+        Puller = { 'Hunt', 'Camp', 'Gather' },
         Assist = { 'Chase', 'Camp', 'Backline', 'Healer' },
     },
     PULL_STYLES   = { 'Melee', 'Spell', 'Pet', 'Ranged' },
@@ -156,6 +156,7 @@ local MODES = {
     SUB_DESC      = {
         ['Puller:Hunt']     = 'Roams within search radius looking for valid mobs and kills them on the spot.',
         ['Puller:Camp']     = 'Pulls mobs within radius back to set camp location and tanks/fights them at camp.',
+        ['Puller:Gather']   = 'Out of combat, walks to the nearest Glowing Globe and picks it up: needed pieces are added to your collection, ones you already have are destroyed. Does not pull; fights anything that aggros, then resumes gathering.',
         ['Assist:Chase']    = 'Follows Main Assist everywhere and assists on MA target.',
         ['Assist:Camp']     = 'Holds set camp position and assists MA on MA target, returning to camp when idle.',
         ['Assist:Backline'] = 'Ranged/caster support; assists MA without moving to melee range.',
@@ -221,7 +222,7 @@ local function sanitizeModeConfig(c)
     end
 
     if c.mode == 'Puller' then
-        if c.submode ~= 'Hunt' and c.submode ~= 'Camp' then c.submode = 'Hunt' end
+        if c.submode ~= 'Hunt' and c.submode ~= 'Camp' and c.submode ~= 'Gather' then c.submode = 'Hunt' end
     elseif c.mode == 'Assist' then
         if c.submode ~= 'Chase' and c.submode ~= 'Camp' and c.submode ~= 'Backline' and c.submode ~= 'Healer' then c.submode = 'Chase' end
     else
@@ -4150,6 +4151,10 @@ runtime.clearTarget = clearTarget
 
 local function clearCursor(force)
     if force ~= true and ctrl.auto_inventory_cursor == false then return false end
+    -- Puller Gather is holding a globe piece to collect/destroy: leave it alone
+    if force ~= true and runtime.gather and runtime.gather.phase and runtime.gather.phase ~= 'IDLE' then
+        return false
+    end
     local item = mq.TLO.Cursor
     if not item() or (item.ID() or 0) <= 0 then return false end
     pcall(function()
@@ -13892,8 +13897,8 @@ function UI.drawControlTab()
         end
 
 
-        if ctrl.submode == 'Hunt' then
-            accent(ARC, 'Puller (Hunt)')
+        if ctrl.submode == 'Hunt' or ctrl.submode == 'Gather' then
+            accent(ARC, ctrl.submode == 'Gather' and 'Puller (Gather)' or 'Puller (Hunt)')
             ImGui.SetNextItemWidth(UI.px(180))
             local huntR, huntRChanged = ImGui.SliderInt('Search Radius', ctrl.hunter_radius or 1500, 50, 2000)
             if huntRChanged then
@@ -14098,10 +14103,10 @@ function UI.drawControlTab()
                 'When checked, Puller systematically travels through configured 3D waypoints in a loop to search for mobs instead of remaining stationary.')
         end
 
-        if ctrl.submode == 'Hunt' then UI.drawAnchorPatrolSettings() end
+        if ctrl.submode == 'Hunt' or ctrl.submode == 'Gather' then UI.drawAnchorPatrolSettings() end
 
         if ctrl.use_waypoints then
-            if ctrl.submode ~= 'Hunt' then ImGui.SameLine() end
+            if ctrl.submode ~= 'Hunt' and ctrl.submode ~= 'Gather' then ImGui.SameLine() end
             ImGui.SetNextItemWidth(UI.px(120))
             local newRad, changedRad = ImGui.SliderInt('Arrival Radius##wpRadius', ctrl.waypoint_radius or 20, 5, 100)
             if changedRad then
@@ -17004,6 +17009,9 @@ function UI.miniActivity()
     pcall(function() navActive = (mq.TLO.Navigation.Active() == true) end)
     if navActive then
         if ctrl.mode == 'Puller' and ctrl.submode == 'Hunt' then return 'Roaming for a target', ARC end
+        if ctrl.mode == 'Puller' and ctrl.submode == 'Gather' then
+            return (runtime.gather and runtime.gather.targetId) and 'Heading to a globe' or 'Roaming for globes', ARC
+        end
         if ctrl.mode == 'Assist' and ctrl.submode == 'Chase' then return 'Following the Main Assist', ARC end
         if ctrl.camp_loc and UI.modeUsesCamp() then return 'Returning to camp', ARC end
         return 'Moving', ARC
@@ -23842,7 +23850,7 @@ end
 -- Opt-in patrol policy. The legacy wpTick path below is unchanged.
 function runtime.wpAnchorActive()
     return ctrl.waypoint_anchors == true and ctrl.use_waypoints == true
-        and ctrl.mode == 'Puller' and ctrl.submode == 'Hunt'
+        and ctrl.mode == 'Puller' and (ctrl.submode == 'Hunt' or ctrl.submode == 'Gather')
         and ctrl.waypoints and #ctrl.waypoints > 0
 end
 
@@ -24955,7 +24963,7 @@ end
 -- pick, the movement leash in moveToward and the idle return -- goes through
 -- here so they cannot drift apart.
 function runtime.huntAnchor()
-    if not ctrl or ctrl.mode ~= 'Puller' or ctrl.submode ~= 'Hunt' then return nil end
+    if not ctrl or ctrl.mode ~= 'Puller' or (ctrl.submode ~= 'Hunt' and ctrl.submode ~= 'Gather') then return nil end
     local wp = runtime.wpNode and runtime.wpNode()
     if wp then
         if wp.kind == 'Travel' then return nil end
@@ -25108,6 +25116,709 @@ function runtime.anchorRoamTick()
         end
     end
     runtime.anchorRoamNextAt = now + C.PAUSE_SECS -- nothing pathable this round; try again after the pause
+    return false
+end
+
+-- ============================================================================
+-- Puller (Gather): out of combat, walk to the nearest collection ground spawn
+-- (ctrl.gather_name, default "Glowing Globe"), pick it up, then either add the
+-- piece to your collection (right-click) or destroy it if you already have it.
+-- "Already have it" = not listed as missing in /outputfile achievements.
+-- Fights are left to the normal Puller (Hunt) code: anything that aggros takes
+-- priority. Every step is a small, non-blocking state change per combat tick.
+-- All state lives on runtime.gather (main chunk is near the 200-local limit).
+-- ============================================================================
+runtime.gather = runtime.gather or { phase = 'IDLE', skip = {}, done = {} }
+
+function runtime.gatherName() return ctrl.gather_name or 'Glowing Globe' end
+
+-- Gather log: <MQ>/Logs/tac_gather.log. Every chat message goes in; with
+-- /ac gathertrace on, so does a step-by-step trace (gatherTrace).
+function runtime.gatherLog(msg)
+    pcall(function()
+        if not runtime.gatherLogPath then
+            local dir
+            pcall(function() dir = mq.TLO.MacroQuest.Path('logs')() end)
+            runtime.gatherLogPath = (dir and dir ~= '' and dir or (mq.configDir .. '/../Logs')) .. '/tac_gather.log'
+        end
+        local path = runtime.gatherLogPath
+        local f = io.open(path, 'a')
+        if not f then return end
+        msg = tostring(msg):gsub('\a[%-]?[%a]', '')
+        f:write(string.format('[%s] %s\n', os.date('%H:%M:%S'), msg))
+        f:close()
+    end)
+end
+
+function runtime.gatherTrace(fmt, ...)
+    if not ctrl.gather_trace then return end
+    local ok, msg = pcall(string.format, fmt, ...)
+    runtime.gatherLog('  ' .. (ok and msg or fmt))
+end
+
+-- Pick an item up out of the bags onto the cursor by its exact slot
+-- (/itemnotify by name is unreliable for items in closed bags), confirming the
+-- quantity window if a stack opens one.
+function runtime.gatherLift(itemName, button)
+    button = button or 'leftmouseup'
+    local how = 'name'
+    pcall(function()
+        local qw = mq.TLO.Window('QuantityWnd')
+        if button == 'leftmouseup' and qw() and qw.Open() then
+            mq.cmd('/notify QuantityWnd QTYW_Accept_Button leftmouseup')
+            how = 'quantity accept'
+            return
+        end
+        -- Scan the bags the way TAC's inventory plugin does (1-based sub-slots)
+        local want = itemName:lower()
+        local function isIt(obj)
+            local ok, nm = pcall(function() return obj() and obj.Name() end)
+            return ok and nm and tostring(nm):lower() == want
+        end
+        local cmd
+        for p = 1, 10 do
+            local pack = mq.TLO.Me.Inventory('pack' .. p)
+            if isIt(pack) then cmd = 'pack' .. p break end
+            local cap = 0
+            pcall(function() cap = tonumber(pack.Container()) or 0 end)
+            for sub = 1, cap do
+                if isIt(pack.Item(sub)) then cmd = string.format('in pack%d %d', p, sub) break end
+            end
+            if cmd then break end
+        end
+        if cmd then
+            mq.cmdf('/nomodkey /itemnotify %s %s', cmd, button)
+            how = cmd
+        else
+            mq.cmdf('/nomodkey /itemnotify "%s" %s', itemName, button)
+        end
+    end)
+    runtime.gatherTrace('%s %s via %s', button, itemName, how)
+end
+
+function runtime.gatherSay(fmt, ...)
+    local msg = string.format(fmt, ...)
+    print('\ag[Gather]\ax ' .. msg)
+    runtime.gatherLog(msg)
+end
+
+function runtime.gatherCursorName()
+    local name
+    pcall(function()
+        local c = mq.TLO.Cursor
+        if c() and (c.ID() or 0) > 0 then name = c.Name() end
+    end)
+    return name
+end
+
+-- Item name -> count across the ten bag/inventory slots (spots what a pickup
+-- added if it skipped the cursor, e.g. Cursor Manager's Auto-Clear).
+function runtime.gatherSnapshot()
+    local counts = {}
+    for slot = 23, 32 do
+        pcall(function()
+            local item = mq.TLO.Me.Inventory(slot)
+            if not item() then return end
+            local function add(it)
+                if it() and (it.ID() or 0) > 0 then
+                    local n = it.Name()
+                    counts[n] = (counts[n] or 0) + math.max(1, it.Stack() or 1)
+                end
+            end
+            add(item)
+            for i = 1, (item.Container() or 0) do add(item.Item(i)) end
+        end)
+    end
+    return counts
+end
+
+function runtime.gatherNewItem(before)
+    for n, c in pairs(runtime.gatherSnapshot()) do
+        if c > ((before or {})[n] or 0) then return n end
+    end
+    return nil
+end
+
+function runtime.gatherAchievementsPath()
+    if ctrl.gather_achievements_file and ctrl.gather_achievements_file ~= '' then
+        return ctrl.gather_achievements_file
+    end
+    return string.format('%s/%s_%s-Achievements.txt', mq.TLO.EverQuest.Path() or '.',
+        mq.TLO.Me.CleanName() or 'unknown', mq.TLO.EverQuest.Server() or 'unknown')
+end
+
+function runtime.gatherFileExists(path)
+    local f = io.open(path, 'r')
+    if f then f:close() return true end
+    return false
+end
+
+-- Start a fresh achievements export. The old file is moved aside so we can
+-- tell when EQ has written the new one; gatherExportDone() restores it on failure.
+function runtime.gatherExportStart()
+    local g = runtime.gather
+    local path = runtime.gatherAchievementsPath()
+    g.exportPath, g.exportBak = path, path .. '.gather-bak'
+    os.remove(g.exportBak)
+    g.exportHadOld = runtime.gatherFileExists(path)
+    if g.exportHadOld and not os.rename(path, g.exportBak) then return false end
+    mq.cmd(ctrl.gather_export_cmd or '/outputfile achievements')
+    g.exportAt = os.clock()
+    return true
+end
+
+-- nil = still waiting; false = failed; table = set of missing piece names (lowercase)
+function runtime.gatherExportDone()
+    local g = runtime.gather
+    local path = g.exportPath
+    if not runtime.gatherFileExists(path) then
+        if os.clock() - (g.exportAt or 0) < 6 then return nil end
+        if g.exportHadOld then os.rename(g.exportBak, path) end
+        return false
+    end
+    if os.clock() - (g.exportAt or 0) < 0.5 then return nil end -- let EQ finish writing
+    os.remove(g.exportBak)
+    local f = io.open(path, 'r')
+    if not f then return false end
+    -- missing[piece] = true for every unfinished component line.
+    -- Collection sets look like "I<tab>Set Name (Zone Long Name)" followed by
+    -- their missing pieces; from those we also build, per zone,
+    --   zoneSets[zone][set] = number of pieces still missing
+    --   pieceSet[piece]     = { zone = zone, set = set }
+    local missing, zoneSets, pieceSet, pieceZones = {}, {}, {}, {}
+    local curZone, curSet
+    for line in f:lines() do
+        local name, have, need = line:match('^I\t\t(.-)\t(%d+)/(%d+)%s*$')
+        if name then
+            if tonumber(have) < tonumber(need) then
+                local key = name:gsub('^%s+', ''):gsub('%s+$', ''):lower()
+                missing[key] = true
+                if curZone then
+                    zoneSets[curZone] = zoneSets[curZone] or {}
+                    zoneSets[curZone][curSet] = (zoneSets[curZone][curSet] or 0) + 1
+                    -- Same piece name can be missing in several zones; prefer this zone's
+                    if not pieceSet[key] or curZone == runtime.gatherZoneKey() then
+                        pieceSet[key] = { zone = curZone, set = curSet }
+                    end
+                    pieceZones[key] = pieceZones[key] or {}
+                    pieceZones[key][curZone] = true
+                end
+            end
+        else
+            local header = line:match('^I\t([^\t]+)%s*$')
+            local set, zone = (header or ''):match('^(.-)%s*%((.+)%)%s*$')
+            if set and zone then
+                curSet, curZone = set:lower(), zone:lower()
+            else
+                curSet, curZone = nil, nil
+            end
+        end
+    end
+    f:close()
+    g.zoneSets, g.pieceSet, g.pieceZones = zoneSets, pieceSet, pieceZones
+    return missing
+end
+
+function runtime.gatherZoneKey()
+    return tostring(mq.TLO.Zone.Name() or ''):lower()
+end
+
+-- After an export (or a piece being collected), decide whether this zone is
+-- finished. Done when either:
+--   * the zone has no unfinished collection sets at all, or
+--   * every set we've seen globes give pieces for is complete (the remaining
+--     sets are mob drops, so more globes would only be destroyed).
+-- Learned "globe sets" are saved per zone in ctrl.gather_globe_sets.
+function runtime.gatherCheckDone()
+    local g = runtime.gather
+    local zone = runtime.gatherZoneKey()
+    if zone == '' or not g.zoneSets then return false end
+    local open = g.zoneSets[zone] or {}
+    local reason
+    if next(open) == nil then
+        reason = 'all collections in this zone are complete'
+    else
+        -- Which of this zone's sets come from globes? Learned from pickups, plus
+        -- the shared collections data file (seeded from the TSC site).
+        local orbSets, known = {}, false
+        for set in pairs((ctrl.gather_globe_sets and ctrl.gather_globe_sets[zone]) or {}) do
+            orbSets[set], known = true, true
+        end
+        local okFile, t = pcall(function()
+            local chunk = loadfile(mq.configDir .. '/tsc_collections.lua')
+            return chunk and chunk()
+        end)
+        local allMob = true
+        if okFile and type(t) == 'table' and type(t.sets) == 'table' then
+            for set in pairs(open) do
+                local e = t.sets[zone .. '|' .. set]
+                if e and e.source == 'orb' then orbSets[set], known = true, true end
+                if not (e and e.source == 'mob') then allMob = false end
+            end
+        else
+            allMob = false
+        end
+        if allMob then
+            reason = 'only mob-drop pieces are left here'
+        elseif known then
+            local allDone = true
+            for set in pairs(orbSets) do
+                if (open[set] or 0) > 0 then allDone = false break end
+            end
+            if allDone then reason = 'every set globes drop for is complete' end
+        end
+    end
+    if reason and not g.done[zone] then
+        g.done[zone] = true
+        g.targetId = nil
+        stopMoving()
+        runtime.gatherSay('\agFinished:\ax %s. Gathering stopped here (still fighting anything that aggros).', reason)
+    end
+    return reason ~= nil
+end
+
+-- Remember which set a globe piece belongs to, so we know when globes are done.
+function runtime.gatherLearnSet(item)
+    local g = runtime.gather
+    local ps = g.pieceSet and g.pieceSet[item:lower()]
+    -- Log it for the Collections window (collections.lua): "orb|item|zone|set|time"
+    pcall(function()
+        local f = io.open(mq.configDir .. '/tsc_collections_learned.txt', 'a')
+        if f then
+            f:write(string.format('orb|%s|%s|%s|%d\n', item, ps and ps.zone or runtime.gatherZoneKey(),
+                ps and ps.set or '', os.time()))
+            f:close()
+        end
+    end)
+    if not ps then return nil end
+    ctrl.gather_globe_sets = ctrl.gather_globe_sets or {}
+    ctrl.gather_globe_sets[ps.zone] = ctrl.gather_globe_sets[ps.zone] or {}
+    if not ctrl.gather_globe_sets[ps.zone][ps.set] then
+        ctrl.gather_globe_sets[ps.zone][ps.set] = true
+        runtime.saveLoadout(true)
+    end
+    return ps
+end
+
+function runtime.gatherReset()
+    local g = runtime.gather
+    g.phase, g.item, g.tries, g.before = 'IDLE', nil, 0, nil
+    g.lastMissing = nil -- a destroy always needs this pickup's own fresh export
+    g.retriedClick = nil
+end
+
+-- Processing steps after a pickup. Runs every Gather tick, in or out of combat
+-- (nothing here moves you). Returns true while an item is being handled.
+function runtime.gatherProcessTick()
+    local g = runtime.gather
+    local now = os.clock()
+    local phase = g.phase
+    if phase == 'IDLE' then return false end
+
+    if phase == 'CHECK' then
+        -- Zone-in / start-up check: is there anything left to gather here?
+        local missing = runtime.gatherExportDone()
+        if missing == nil then return true end
+        g.checkedZone = runtime.gatherZoneKey()
+        if missing then runtime.gatherCheckDone() end
+        runtime.gatherReset()
+        return false
+    end
+
+    if phase == 'CLICK' then
+        if runtime.isCombat() then runtime.gatherReset() return false end -- aggro mid-grab: fight first
+        -- Make sure the item target is the globe we're standing at before clicking
+        local tid, tdist = 0, 9e9
+        pcall(function()
+            tid = mq.TLO.ItemTarget.ID() or 0
+            tdist = mq.TLO.ItemTarget.Distance3D() or 9e9
+        end)
+        runtime.gatherTrace('CLICK check: itemtarget id=%s dist=%.1f name=%s want=%s try=%d', tostring(tid), tdist,
+            tostring(mq.TLO.ItemTarget.DisplayName() or '-'), tostring(g.groundId), g.tgtTries or 0)
+        if tdist > 18 and (g.tgtTries or 0) < 3 then
+            -- Target didn't take yet (or /itemtarget hasn't landed): try again next tick
+            g.tgtTries = (g.tgtTries or 0) + 1
+            runtime.gatherTargetId(g.groundId)
+            return true
+        end
+        if tdist > 18 then
+            if g.groundId then g.skip[g.groundId] = os.time() + 60 end
+            if tid == 0 then
+                runtime.gatherSay('\arCouldn\'t item-target the globe\ax (id %s); skipping this one 60s', tostring(g.groundId))
+            else
+                runtime.gatherSay('\arWrong globe targeted\ax (item target %.0f away, id %s vs %s); skipping this one 60s',
+                    tdist, tostring(tid), tostring(g.groundId))
+            end
+            runtime.gatherReset()
+            return false
+        end
+        mq.cmd('/click left item')
+        runtime.gatherTrace('clicked; waiting for item on cursor/in bags')
+        g.phase, g.at = 'GRAB', now
+    elseif phase == 'GRAB' then
+        local name = runtime.gatherCursorName() or runtime.gatherNewItem(g.before)
+        if name then
+            g.item = name
+            runtime.gatherSay('\at%s\ax picked up', name)
+            if runtime.gatherExportStart() then
+                g.phase = 'EXPORT'
+            else
+                runtime.gatherSay('\at%s\ax kept (couldn\'t refresh achievements)', name)
+                g.phase, g.at = 'STOW_ONLY', now
+            end
+        elseif now - g.at > 3 then
+            g.skip[g.groundId or 0] = os.time() + 30
+            runtime.gatherSay('\arPickup failed\ax (skipping it for 30s)')
+            runtime.gatherReset()
+        end
+    elseif phase == 'EXPORT' then
+        local missing = runtime.gatherExportDone()
+        if missing == nil then return true end
+        g.lastMissing = missing or nil
+        if missing == false then
+            runtime.gatherSay('\at%s\ax kept (achievements export didn\'t update)', g.item)
+            g.phase, g.at = 'STOW_ONLY', now
+        elseif missing[g.item:lower()] then
+            -- Missing somewhere in the export (any zone): NEVER destroy it.
+            -- Try to collect it; if that didn't take before, just keep it.
+            if (g.rejected or {})[runtime.gatherZoneKey() .. '|' .. g.item:lower()] then
+                runtime.gatherSay('\at%s\ax \aykept\ax (still listed as missing; right-click it yourself to add it)', g.item)
+                g.phase, g.at = 'STOW_ONLY', now
+            else
+                g.itemSet = runtime.gatherLearnSet(g.item)
+                g.phase, g.at = 'STOW', now
+            end
+        elseif ctrl.gather_destroy == false then
+            runtime.gatherSay('\at%s\ax kept (destroy is off)', g.item)
+            g.phase, g.at = 'STOW_ONLY', now
+        else
+            g.phase, g.at, g.tries = 'DESTROY', now, 0
+        end
+    elseif phase == 'STOW' or phase == 'STOW_ONLY' then
+        if runtime.gatherCursorName() then
+            local inBags = (mq.TLO.FindItemCount('=' .. g.item)() or 0) > 0
+            if now - g.at > 4 then
+                -- Leave it on the cursor for you; never destroy a piece the export lists as missing
+                runtime.gatherSay('\ar%s stuck on cursor\ax (%s) - left on your cursor', g.item,
+                    inBags and 'you already carry one' or 'bags full?')
+                g.itemSet = nil
+                runtime.gatherReset()
+            else
+                mq.cmd('/autoinventory')
+            end
+            return true
+        end
+        if phase == 'STOW_ONLY' then runtime.gatherReset() return false end
+        local count = mq.TLO.FindItemCount('=' .. g.item)() or 0
+        if count > 0 then
+            -- Right-click to add it, then check it was actually taken (VERIFY)
+            runtime.gatherLift(g.item, 'rightmouseup')
+            g.countBefore = count
+            g.phase, g.at = 'VERIFY', now
+            return true
+        end
+        runtime.gatherSay('\ar%s not found in bags\ax', g.item)
+        g.itemSet = nil
+        runtime.gatherReset()
+    elseif phase == 'VERIFY' then
+        local count = mq.TLO.FindItemCount('=' .. g.item)() or 0
+        if count < (g.countBefore or 0) then
+            runtime.gatherSay('\at%s\ax \aycollected\ax', g.item)
+            -- Count it off locally so we notice a finished set without another export
+            local ps = g.itemSet
+            local open = ps and g.zoneSets and g.zoneSets[ps.zone]
+            if open and open[ps.set] then
+                open[ps.set] = open[ps.set] - 1
+                if open[ps.set] <= 0 then open[ps.set] = nil end
+            end
+            g.itemSet = nil
+            runtime.gatherReset()
+            runtime.gatherCheckDone()
+        elseif now - g.at > 2 and not g.retriedClick then
+            -- First right-click didn't take: try once more by name
+            g.retriedClick = true
+            runtime.gatherTrace('right-click retry by name for %s', g.item)
+            mq.cmdf('/nomodkey /itemnotify "%s" rightmouseup', g.item)
+        elseif now - g.at > 5 then
+            -- Still in the bags: the right-click didn't add it. The export says
+            -- it's missing, so KEEP it (never destroy a listed piece) and stop
+            -- re-trying it in this zone.
+            g.rejected = g.rejected or {}
+            g.rejected[runtime.gatherZoneKey() .. '|' .. g.item:lower()] = true
+            g.itemSet = nil
+            runtime.gatherSay('\at%s\ax \aykept\ax in bags (right-click didn\'t add it; try right-clicking it yourself)', g.item)
+            runtime.gatherReset()
+        end
+    elseif phase == 'DESTROY' then
+        local cur = runtime.gatherCursorName()
+        if cur and cur ~= g.item then
+            runtime.gatherSay('\at%s\ax kept (something else is on your cursor)', g.item)
+            runtime.gatherReset()
+        elseif cur == g.item then
+            local collectible = false
+            pcall(function() collectible = mq.TLO.Cursor.Collectible() == true end)
+            if ctrl.gather_destroy_any ~= true and not collectible then
+                runtime.gatherSay('\at%s\ax kept (not flagged collectible)', g.item)
+                g.phase, g.at = 'STOW_ONLY', now
+            elseif not g.lastMissing or g.lastMissing[g.item:lower()] then
+                -- Final safety: only destroy when a fresh export says it isn't missing anywhere
+                runtime.gatherSay('\at%s\ax \aykept\ax (not sure it\'s already collected)', g.item)
+                g.phase, g.at = 'STOW_ONLY', now
+            else
+                mq.cmd('/destroy')
+                runtime.gatherSay('\at%s\ax \amdestroyed\ax', g.item)
+                runtime.gatherReset()
+                runtime.gatherCheckDone()
+            end
+        else
+            -- Not on the cursor (something auto-inventoried it): lift it back out of the bags
+            g.tries = (g.tries or 0) + 1
+            if g.tries > 4 or (mq.TLO.FindItemCount('=' .. g.item)() or 0) == 0 then
+                runtime.gatherSay('\at%s\ax kept (couldn\'t lift it back out of your bags to destroy it)', g.item)
+                runtime.gatherReset()
+            else
+                runtime.gatherLift(g.item)
+            end
+        end
+    end
+    return true
+end
+
+-- Idle step: head for the nearest globe and start the pickup. Returns true
+-- while it is handling movement/pickup (the caller should not roam), false
+-- when there's nothing to gather so Hunt's anchor roam / waypoints can run.
+-- Every ground item whose name contains `name` (case-insensitive), nearest first.
+-- Walks the zone's ground list via Ground.First/.Next; if that isn't available,
+-- falls back to Ground.Search (nearest one only).
+-- Matching ground items (userdata) from MQ's Lua API, which lists every ground
+-- item and placeable in the zone. nil when this MQ build doesn't have it.
+function runtime.gatherAllGround(needle)
+    local items
+    local ok = pcall(function()
+        if type(mq.getFilteredGroundItems) == 'function' then
+            items = mq.getFilteredGroundItems(function(gi)
+                local dn = tostring(gi.DisplayName() or gi.Name() or ''):lower()
+                return dn:find(needle, 1, true) ~= nil
+            end)
+        elseif type(mq.getAllGroundItems) == 'function' then
+            items = {}
+            for _, gi in ipairs(mq.getAllGroundItems() or {}) do
+                local dn = tostring(gi.DisplayName() or gi.Name() or ''):lower()
+                if dn:find(needle, 1, true) then items[#items + 1] = gi end
+            end
+        end
+    end)
+    return ok and items or nil
+end
+
+function runtime.gatherCandidates(name)
+    local list, seen, needle, sources = {}, {}, name:lower(), {}
+    local function add(gi, src)
+        local id = gi.ID()
+        if id and id > 0 and not seen[id] then
+            seen[id] = true
+            list[#list + 1] = { id = id, x = gi.X(), y = gi.Y(), z = gi.Z(), d = gi.Distance3D() or 9e9 }
+            sources[src] = true
+        end
+    end
+    -- 1. MQ Lua API: the whole zone
+    local all = runtime.gatherAllGround(needle)
+    if all then
+        for _, gi in ipairs(all) do pcall(add, gi, 'lua api') end
+    end
+    -- 2. Ground.First/.Next walk (can be partial)
+    pcall(function()
+        local it = mq.TLO.Ground.First
+        local guard = 0
+        while it and it() and guard < 3000 do
+            guard = guard + 1
+            local dn = tostring(it.DisplayName() or it.Name() or ''):lower()
+            if dn:find(needle, 1, true) then add(it, 'zone list') end
+            it = it.Next
+        end
+    end)
+    -- 3. Ground.Search: the nearest match
+    pcall(function()
+        local s = mq.TLO.Ground.Search(name)
+        if s() then add(s, 'search') end
+    end)
+    local how = {}
+    for _, k in ipairs({ 'lua api', 'zone list', 'search' }) do
+        if sources[k] then how[#how + 1] = k end
+    end
+    table.sort(list, function(a, b) return a.d < b.d end)
+    return list, (#how > 0 and table.concat(how, ' + ') or (all and 'lua api' or 'no list'))
+end
+
+function runtime.gatherTick()
+    local g = runtime.gather
+    if g.phase ~= 'IDLE' then return true end
+
+    -- Zone finished: stand down (true = caller must not roam either)
+    local zone = runtime.gatherZoneKey()
+    if g.done[zone] then return true end
+
+    if runtime.gatherCursorName() then return false end -- holding something: leave it alone
+
+    -- First time in this zone (or after switching to Gather): see if anything's left
+    if g.checkedZone ~= zone then
+        g.checkedZone = zone
+        if runtime.gatherExportStart() then
+            g.phase, g.at = 'CHECK', os.clock()
+            return true
+        end
+    end
+
+    local name = runtime.gatherName()
+    local now = os.time()
+    local radius = ctrl.gather_radius or ctrl.hunter_radius or 1500
+    local reach = ctrl.gather_reach or 12
+
+    -- Keep heading for the globe we already picked while it's still there
+    local gr
+    if g.targetId then
+        for _, c in ipairs(runtime.gatherCandidates(name)) do
+            if c.id == g.targetId then gr = c break end
+        end
+        if not gr then g.targetId = nil; stopMoving() end
+    end
+
+    -- Otherwise choose the nearest globe in range that isn't skipped and has a
+    -- nav path, looking past unreachable ones (a few path checks per tick).
+    if not gr then
+        local checks = 0
+        local cands, how = runtime.gatherCandidates(name)
+        -- Why nothing qualified, for the "Waiting..." message
+        local skipped = 0
+        for _, c in ipairs(cands) do
+            if g.skip[c.id] and now < g.skip[c.id] then skipped = skipped + 1 end
+        end
+        g.why = { total = #cands, nearest = cands[1] and cands[1].d, radius = radius,
+            skipped = skipped, how = how }
+        if ctrl.gather_trace then
+            local parts = {}
+            for i = 1, math.min(#cands, 6) do
+                local c = cands[i]
+                parts[#parts + 1] = string.format('#%d %.0f@(%.0f,%.0f,%.0f)%s', c.id, c.d, c.x, c.y, c.z,
+                    (g.skip[c.id] and now < g.skip[c.id]) and ' skip' or '')
+            end
+            local sig = string.format('%d/%s/%s', #cands, how, table.concat(parts, ' '))
+            if sig ~= g.lastTraceSig then
+                g.lastTraceSig = sig
+                runtime.gatherTrace('scan: %d found via %s, radius %d: %s', #cands, how, radius, table.concat(parts, ' '))
+            end
+        end
+        for _, c in ipairs(cands) do
+            if c.d > radius then break end
+            if not (g.skip[c.id] and now < g.skip[c.id]) then
+                local ok, has = true, true
+                -- Already in click range: no path needed (off-mesh globes fail the check)
+                if c.d > math.max(reach, 18) and navLoaded() then
+                    checks = checks + 1
+                    -- Full y/x/z first (as TAC's own off-mesh check does), then y/x only
+                    ok, has = pcall(function()
+                        local nav = mq.TLO.Navigation
+                        return nav.PathExists(string.format('loc %.2f %.2f %.2f', c.y, c.x, c.z))()
+                            or nav.PathExists(string.format('locyx %.2f %.2f', c.y, c.x))()
+                    end)
+                end
+                if ok and has then gr = c break end
+                g.skip[c.id] = now + 60
+                g.why.skipped = (g.why.skipped or 0) + 1
+                runtime.gatherSay('\ayNo nav path\ax to %s %.0f away at %.0f, %.0f, %.0f (skipping 60s)',
+                    name, c.d, c.x, c.y, c.z)
+                if checks >= 3 then return false end -- try the rest next tick
+            end
+        end
+        if not gr then return false end
+        runtime.gatherTrace('heading for #%d %.0f away at (%.0f,%.0f,%.0f)', gr.id, gr.d, gr.x, gr.y, gr.z)
+        g.targetId, g.since = gr.id, now
+        pursuit.wanderLoc = nil -- stop any anchor roam leg
+    elseif now - (g.since or now) > (ctrl.gather_timeout or 60) then
+        g.skip[gr.id] = now + 60
+        g.targetId = nil
+        stopMoving()
+        runtime.gatherSay('\arCouldn\'t reach %s\ax (skipping it for 60s)', name)
+        return false
+    end
+
+    -- Arrived when the globe is within click range, or we're standing right
+    -- under/over it (globes can sit off the nav mesh, so a 3D reach alone
+    -- loops forever: nav "reaches" the mesh point, we never get close enough).
+    local flat = 9e9
+    pcall(function()
+        local me = mq.TLO.Me
+        flat = math.sqrt(((me.X() or 0) - gr.x) ^ 2 + ((me.Y() or 0) - gr.y) ^ 2)
+    end)
+    if gr.d <= math.max(reach, 18) or flat <= 10 then
+        runtime.gatherTrace('arrived at #%d: 3d=%.1f flat=%.1f', gr.id, gr.d, flat)
+        stopMoving()
+    elseif not runtime.moveTowardLoc(gr.x, gr.y, gr.z, reach) then
+        return true
+    end
+
+    -- In reach: target this exact globe (by ID), click on the next tick
+    g.targetId = nil
+    g.groundId = gr.id
+    g.before = runtime.gatherSnapshot()
+    runtime.gatherTargetId(gr.id)
+    g.tgtTries = 0
+    g.phase, g.at = 'CLICK', os.clock()
+    return true
+end
+
+-- Is the current item target the globe we want (or at least one in click range)?
+function runtime.gatherTargetOk(id)
+    local ok = false
+    pcall(function()
+        local it = mq.TLO.ItemTarget
+        ok = (it.ID() or 0) > 0 and (it.ID() == id or (it.Distance3D() or 9e9) <= 18)
+    end)
+    return ok
+end
+
+-- Item-target the ground item with this ID. Tries DoTarget on it from each
+-- list, checking after each that it actually took; last resort is
+-- /itemtarget by name (we're standing at the globe, so nearest = this one),
+-- which lands a moment later - the CLICK step re-checks.
+function runtime.gatherTargetId(id)
+    local name = runtime.gatherName()
+    local function try(gi, label)
+        local okCall, err = pcall(function() if gi.ID() == id then gi.DoTarget() end end)
+        local res = runtime.gatherTargetOk(id)
+        if label then
+            runtime.gatherTrace('target via %s: call %s%s -> itemtarget id=%s ok=%s', label,
+                okCall and 'ok' or 'error', okCall and '' or (' (' .. tostring(err) .. ')'),
+                tostring(mq.TLO.ItemTarget.ID() or 0), tostring(res))
+        end
+        return res
+    end
+    if runtime.gatherTargetOk(id) then return true end
+    local all = runtime.gatherAllGround(name:lower())
+    runtime.gatherTrace('targeting #%d: lua api list %s', id, all and (#all .. ' items') or 'unavailable')
+    for _, gi in ipairs(all or {}) do
+        local match = false
+        pcall(function() match = gi.ID() == id end)
+        if match then
+            if try(gi, 'lua api DoTarget') then return true end
+        end
+    end
+    local found = false
+    pcall(function()
+        local it = mq.TLO.Ground.First
+        local guard = 0
+        while it and it() and guard < 3000 do
+            guard = guard + 1
+            if it.ID() == id then found = try(it, 'zone list DoTarget') return end
+            it = it.Next
+        end
+    end)
+    if found then return true end
+    local s
+    pcall(function() s = mq.TLO.Ground.Search(name) end)
+    if s and try(s, 'search DoTarget') then return true end
+    runtime.gatherTrace('falling back to /itemtarget "%s"', name)
+    mq.cmdf('/itemtarget "%s"', name)
     return false
 end
 
@@ -25928,7 +26639,7 @@ function runtime.checkAggroSwitch()
                     isHittingMe = true
                 end
             end)
-            local isHunterMode = (ctrl.mode == 'Manual' or (ctrl.mode == 'Puller' and ctrl.submode == 'Hunt') or ctrl.mode == 'Assist')
+            local isHunterMode = (ctrl.mode == 'Manual' or (ctrl.mode == 'Puller' and (ctrl.submode == 'Hunt' or ctrl.submode == 'Gather')) or ctrl.mode == 'Assist')
             local maxNav = (ctrl and ctrl.xtar_nav_dist) or 150
             local maxRange = isHittingMe and 999 or (isHunterMode and maxNav or 40)
             if d < maxRange and d < bestDist then
@@ -26919,7 +27630,21 @@ local function combatTick()
             else
                 engage = (runtime.pullState == 'FIGHTING')
             end
-        else -- Submode 'Hunt'
+        else -- Submode 'Hunt' (and 'Gather', which shares it but never pulls)
+            local gathering = (ctrl.submode == 'Gather')
+            if gathering then
+                -- Finish handling a picked-up item (cursor/bag work only, safe mid-fight)
+                runtime.gatherProcessTick()
+                -- Gather never goes looking for fights: drop any target that isn't
+                -- already on us so the hunt code below won't walk over to it.
+                if haveNPC and not mq.TLO.Me.Combat() then
+                    local gtid = mq.TLO.Target.ID() or 0
+                    if gtid ~= forceId and not isXTargetId(gtid) then
+                        clearTarget()
+                        haveNPC = false
+                    end
+                end
+            end
             if runtime.wpAnchorActive() and haveNPC and not runtime.wpAutoTargetAllowed(mq.TLO.Target.ID() or 0) then
                 stopMoving()
                 mq.cmd('/attack off')
@@ -27065,7 +27790,12 @@ local function combatTick()
                 local scanRadius = hasWps and (ctrl.waypoint_scan_radius or 100) or (ctrl.hunter_radius or 1500)
                 local id = huntNPCXtarget(maxHuntXtarZ, maxHuntXtarDist)
                 local scanComplete = false
-                if not id then
+                if not id and gathering then
+                    -- Gather: head for the nearest globe instead of a mob. With none
+                    -- in reach, fall through to the anchor roam / waypoint patrol.
+                    if runtime.gatherTick() then return end
+                    scanComplete = true
+                elseif not id then
                     -- In anchor patrol an uncached scan makes each empty result
                     -- safe to use for completion; legacy scan caching is unchanged.
                     id, scanComplete = findRoamTarget(scanRadius, maxHuntZ, ctrl.hunter_min_level,
@@ -27114,7 +27844,21 @@ local function combatTick()
                         end
                         local currentKey = string.format('%d-%d-%d-%d-%d-%s', minLv, maxLv, radius, zDiff, zPlane, anchorKey)
 
-                        if runtime.lastHunterMsgKey ~= currentKey then
+                        if gathering then
+                            local w = runtime.gather.why or {}
+                            local detail
+                            if (w.total or 0) == 0 then
+                                detail = string.format('none found in zone (%s)', w.how or '?')
+                            else
+                                detail = string.format('%d in zone, nearest %.0f away, radius %d, %d skipped as unreachable (%s)',
+                                    w.total, w.nearest or 0, w.radius or 0, w.skipped or 0, w.how or '?')
+                            end
+                            local key = 'gather:' .. tostring(w.total) .. ':' .. tostring(w.skipped)
+                            if runtime.lastHunterMsgKey ~= key then
+                                runtime.lastHunterMsgKey = key
+                                runtime.gatherSay('No %s in range: %s. Waiting...', runtime.gatherName(), detail)
+                            end
+                        elseif runtime.lastHunterMsgKey ~= currentKey then
                             runtime.lastHunterMsgKey = currentKey
                             print(string.format(
                                 '\ay[Triune]\ax Puller (Hunt): No NPCs found (Lvl %d-%d, Radius %d, Max Z %d, Floor Z %d%s). Waiting...',
@@ -27735,7 +28479,7 @@ local function combatTick()
     -- "hold all" on the same tick, flip-flopping the pets until the tag landed.
     local isHuntPetApproach = (ctrl.mode == 'Puller' and (ctrl.pull_style or 'Melee') == 'Pet'
         and haveNPC and not engage
-        and (ctrl.submode == 'Hunt' or (ctrl.submode == 'Camp' and runtime.pullState == 'TO_MOB')))
+        and (ctrl.submode == 'Hunt' or ctrl.submode == 'Gather' or (ctrl.submode == 'Camp' and runtime.pullState == 'TO_MOB')))
 
     local assistMode = ctrl.mode == 'Assist'
     local assistPetReady = assistMode and assistPetTargetId and isSpawnAlive(assistPetTargetId)
@@ -28318,9 +29062,14 @@ local function setTriuneMode(arg1, arg2)
             newSubmode = 'Hunt'
         elseif k2 == 'camp' or k2 == 'pull' then
             newSubmode = 'Camp'
+        elseif k2 == 'gather' or k2 == 'globes' or k2 == 'globe' then
+            newSubmode = 'Gather'
         else
             newSubmode = ctrl.submode or 'Camp'
         end
+    elseif k1 == 'gather' or k1 == 'globes' then
+        newMode = 'Puller'
+        newSubmode = 'Gather'
     elseif k1 == 'hunter' or k1 == 'pethunter' or k1 == 'pettank' then
         newMode = 'Puller'
         newSubmode = 'Hunt'
@@ -28393,6 +29142,11 @@ local function setTriuneMode(arg1, arg2)
         pursuit.approachBestDist = 9e9; pursuit.approachLastProgressAt = 0; pursuit.approachRetryCount = 0
         pursuit.stallRecoveryId = 0; pursuit.stallRecoveryCount = 0
         runtime.clearBreadcrumbs()
+        if runtime.gather then
+            -- Switching (back) into Gather re-checks the zone from scratch
+            runtime.gather.targetId, runtime.gather.checkedZone = nil, nil
+            runtime.gather.done = {}
+        end
         if runtime.pullHpRest then runtime.pullHpRest = false end
         if runtime.medBreakActive then runtime.medBreakActive = false end
     end
@@ -29151,13 +29905,41 @@ local function triuneCommand(...)
         runtime.queueMemAll()
     elseif cmd == 'importbar' or cmd == 'import' or cmd == 'importgems' then
         runtime.importCurrentGems()
+    elseif cmd == 'gatherdestroy' or cmd == 'gatherany' then
+        -- /ac gatherdestroy on|off : destroy already-collected pieces (default on)
+        -- /ac gatherany on|off     : destroy even if EQ doesn't flag the item collectible
+        local v = string.lower(args[2] or '')
+        local on = (v ~= 'off' and v ~= '0' and v ~= 'false')
+        if cmd == 'gatherdestroy' then ctrl.gather_destroy = on else ctrl.gather_destroy_any = on end
+        print(string.format('\ag[Gather]\ax %s: %s', cmd == 'gatherdestroy' and 'destroy collected pieces'
+            or 'destroy without collectible flag', on and '\agON\ax' or '\arOFF\ax'))
+        runtime.saveLoadout(true)
+    elseif cmd == 'gathername' then
+        local nm = table.concat(args, ' ', 2)
+        if nm ~= '' then ctrl.gather_name = nm; runtime.saveLoadout(true) end
+        print(string.format('\ag[Gather]\ax looking for ground spawn: %s', runtime.gatherName()))
+    elseif cmd == 'gathertrace' then
+        local v = (args[2] or ''):lower()
+        if v == 'on' then ctrl.gather_trace = true
+        elseif v == 'off' then ctrl.gather_trace = false
+        else ctrl.gather_trace = not ctrl.gather_trace end
+        runtime.saveLoadout(true)
+        runtime.gatherSay('detailed trace %s', ctrl.gather_trace and 'ON' or 'OFF')
+        print('\ag[Gather]\ax log file: ' .. tostring(runtime.gatherLogPath))
+    elseif cmd == 'gatherradius' then
+        local r = tonumber(args[2])
+        if r and r > 0 then ctrl.gather_radius = math.floor(r)
+        elseif args[2] == 'off' or args[2] == 'hunt' then ctrl.gather_radius = nil end
+        runtime.saveLoadout(true)
+        print(string.format('\ag[Gather]\ax search radius: %d%s', ctrl.gather_radius or ctrl.hunter_radius or 1500,
+            ctrl.gather_radius and '' or ' (using Hunt Search Radius)'))
     elseif runtime.pluginManager and runtime.pluginManager.onCommand(cmd, args) then
         return
     elseif setTriuneMode(args[1], args[2]) then
         return
     else
         print(
-            '\ay[Triune]\ax usage: /ac [run|pause|burn|memall|importbar|compact|ghost|scale|status|spellbook|cursorui|dps|map|inv|buffbot|net|btn|update|clearcursor|style|range|zplane|huntz|pullhp|preset|help|pullcon|wp|manual|puller [hunt|camp]|assist [chase|camp|backline]]')
+            '\ay[Triune]\ax usage: /ac [run|pause|burn|memall|importbar|compact|ghost|scale|status|spellbook|cursorui|dps|map|inv|buffbot|net|btn|update|clearcursor|style|range|zplane|huntz|pullhp|preset|help|pullcon|wp|manual|puller [hunt|camp|gather]|gatherdestroy|gatherany|gathername|gatherradius|gathertrace|assist [chase|camp|backline]]')
     end
 end
 

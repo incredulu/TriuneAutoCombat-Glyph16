@@ -1,6 +1,11 @@
 # Triune AutoCombat Change Log
 
 
+## 2026-12-24 (the-second-calling)
+
+- Puller **Gather** submode: out of combat, walks to the nearest Glowing Globe, clicks it, and right-clicks the piece into Collections when the achievements export still lists it. A piece already collected is destroyed only when it is not listed as missing in any zone. Gather stops once the zone's orb sets are done. Commands: `/ac gatherradius <n>|hunt|off`, `/ac gathertrace on|off`, `/ac gatherdestroy on|off`. Log: `Logs/tac_gather.log`.
+- TAC's cursor auto-inventory before casts is paused while Gather is handling a piece.
+- New standalone `collections.lua` (`/lua run collections`): a window listing the collection pieces still needed, tagged orb or mob, refreshed from `/outputfile achievements` on start, on zone change and on collect messages. Set sources are seeded in `TAC/config/tsc_collections.lua`.
 ## 2026-12-13
 
 - Glyph16 release **3.6.1-glyph16.1**. Same code as the 2026-12-12 entry, tagged so the release workflow can pack `TriuneAutocombat-Update.zip` and `TriuneAutocombat-full.zip`.
