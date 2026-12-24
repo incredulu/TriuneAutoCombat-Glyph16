@@ -41,7 +41,7 @@ local plugin = {
     hasThread          = false,
 }
 
-local REPO            = 'gennro/TriuneAutocombat'
+local REPO            = 'conorhodder/TriuneAutoCombat-Glyph16'
 local API_URL         = 'https://api.github.com/repos/' .. REPO .. '/releases/latest'
 local RELEASES_URL    = 'https://github.com/' .. REPO .. '/releases'
 local USER_AGENT      = 'TriuneAutoCombat-UpdateCheck'

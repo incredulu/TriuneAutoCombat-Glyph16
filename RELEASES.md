@@ -4,6 +4,14 @@ Short, human-readable notes for each release. The GitHub release page is built
 from the entry that matches the tag (`v3.0` -> `## 3.0`). The full, detailed
 history of every change stays in [CHANGELOG.md](CHANGELOG.md).
 
+## 3.6.1-glyph16.1-tsc.1
+
+The Second Calling build of 3.6.1-glyph16.1. Drop-in update; everything new is off until you turn it on.
+
+- **Gather (Puller submode):** out of combat, walks to the nearest Glowing Globe, clicks it and adds the piece to Collections. A piece you already have is destroyed only if it is not listed as missing anywhere. Stops once the zone's orb sets are done. `/ac gatherradius`, `/ac gathertrace`, `/ac gatherdestroy`; log in `Logs/tac_gather.log`.
+- **Collections window:** `/lua run collections` lists the collection pieces you still need, marked orb or mob, and refreshes from your achievements on start, on zone change and when you collect.
+- **Update Checker** now looks at this fork's releases.
+
 ## 3.6.1-glyph16.1
 
 Glyph16 build of 3.6.1. Drop-in update for a Glyph16 MacroQuest folder. Triune `main` is unchanged.
